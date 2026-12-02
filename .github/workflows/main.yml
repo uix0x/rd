@@ -13,45 +13,49 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Configure Remote Desktop
+      - name: Configure RDP
         shell: pwsh
-        env:
-          RDP_USER: ${{ vars.RDP_USER || 'rdpuser' }}
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-              throw "RDP_PASSWORD secret is required."
+          $User = "rdpuser"
+
+          $Password = "${{ secrets.RDP_PASSWORD }}"
+
+          if ([string]::IsNullOrWhiteSpace($Password)) {
+              $Bytes = New-Object byte[] 24
+              [Security.Cryptography.RandomNumberGenerator]::Fill($Bytes)
+              $Password = [Convert]::ToBase64String($Bytes) + "Aa1!"
           }
 
-          $Password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $SecurePassword = ConvertTo-SecureString $Password -AsPlainText -Force
 
-          if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name $env:RDP_USER -Password $Password -PasswordNeverExpires
+          if (!(Get-LocalUser -Name $User -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name $User -Password $SecurePassword -PasswordNeverExpires
           } else {
-              Set-LocalUser -Name $env:RDP_USER -Password $Password
+              Set-LocalUser -Name $User -Password $SecurePassword
           }
 
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $User -ErrorAction SilentlyContinue
 
           Set-ItemProperty `
-            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
-            -Name "fDenyTSConnections" -Value 0
+            "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
 
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
 
-          "RDP_USER=$env:RDP_USER" >> $env:GITHUB_ENV
+          "RDP_USER=$User" >> $env:GITHUB_ENV
+          "RDP_PASSWORD=$Password" >> $env:GITHUB_ENV
 
       - name: Install Tailscale
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $Installer = "$env:TEMP\tailscale-setup.exe"
+          $Installer = "$env:TEMP\tailscale.exe"
 
           Invoke-WebRequest `
             "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
@@ -74,46 +78,42 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+          if (!$env:TS_AUTHKEY) {
               throw "TAILSCALE_AUTHKEY secret is required."
           }
 
           & $env:TAILSCALE_EXE up `
             --authkey=$env:TS_AUTHKEY `
-            --hostname="gh-windows-$env:GITHUB_RUN_ID" `
+            --hostname="windows-2022-$env:GITHUB_RUN_ID" `
             --accept-dns=false
 
           if ($LASTEXITCODE -ne 0) {
               throw "Tailscale connection failed."
           }
 
-          $IP = ""
+          Start-Sleep -Seconds 10
 
-          for ($i = 0; $i -lt 12; $i++) {
-              Start-Sleep 5
-              $IP = (& $env:TAILSCALE_EXE ip -4 2>$null | Select-Object -First 1)
-              if ($IP) { break }
-          }
+          $IP = & $env:TAILSCALE_EXE ip -4 | Select-Object -First 1
 
           if (!$IP) {
-              throw "Tailscale IP not assigned."
+              throw "Tailscale IP not found."
           }
 
           "TAILSCALE_IP=$IP" >> $env:GITHUB_ENV
 
-      - name: RDP Access Information
+      - name: Show RDP Information
         shell: pwsh
         run: |
-          Write-Host "================================"
-          Write-Host "WINDOWS SERVER 2022 RDP"
-          Write-Host "================================"
+          Write-Host "=================================="
+          Write-Host "WINDOWS SERVER 2022"
+          Write-Host "=================================="
           Write-Host "Host: $env:TAILSCALE_IP"
           Write-Host "Port: 3389"
           Write-Host "User: $env:RDP_USER"
-          Write-Host "Password: GitHub Secret RDP_PASSWORD"
-          Write-Host "================================"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "=================================="
 
           while ($true) {
-              Write-Host "[$(Get-Date -Format o)] Server Running"
+              Write-Host "Windows Server Running..."
               Start-Sleep -Seconds 300
           }
