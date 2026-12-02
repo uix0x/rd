@@ -1,119 +1,33 @@
-
-name: windows-2022-rdp-tailscale
-
+name: Windows RDP via Tailscale
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  windows-server:
+  rdp:
     runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
-      - name: Configure RDP
-        shell: pwsh
+      - name: Enable RDP
+        shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $User = "rdpuser"
-
-          $Password = "${{ secrets.RDP_PASSWORD }}"
-
-          if ([string]::IsNullOrWhiteSpace($Password)) {
-              $Bytes = New-Object byte[] 24
-              [Security.Cryptography.RandomNumberGenerator]::Fill($Bytes)
-              $Password = [Convert]::ToBase64String($Bytes) + "Aa1!"
-          }
-
-          $SecurePassword = ConvertTo-SecureString $Password -AsPlainText -Force
-
-          if (!(Get-LocalUser -Name $User -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name $User -Password $SecurePassword -PasswordNeverExpires
-          } else {
-              Set-LocalUser -Name $User -Password $SecurePassword
-          }
-
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $User -ErrorAction SilentlyContinue
-
-          Set-ItemProperty `
-            "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
-            -Name fDenyTSConnections -Value 0
-
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          # تعيين كلمة مرور لمستخدم runneradmin الافتراضي
+          Set-LocalUser -Name "runneradmin" -Password (ConvertTo-SecureString -AsPlainText "${{ secrets.RDP_PASS }}" -Force)
 
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-
-          "RDP_USER=$User" >> $env:GITHUB_ENV
-          "RDP_PASSWORD=$Password" >> $env:GITHUB_ENV
-
-      - name: Install Tailscale
-        shell: pwsh
+      - name: Install & Connect Tailscale
+        shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile "$env:TEMP\tailscale.msi"
+          Start-Process msiexec.exe -ArgumentList "/i", "$env:TEMP\tailscale.msi", "/quiet", "/norestart" -Wait
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gha-rdp
+          Start-Sleep -Seconds 8
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
 
-          $Installer = "$env:TEMP\tailscale.exe"
-
-          Invoke-WebRequest `
-            "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
-            -OutFile $Installer
-
-          Start-Process $Installer -ArgumentList "/quiet" -Wait
-
-          $Tailscale = "C:\Program Files\Tailscale\tailscale.exe"
-
-          if (!(Test-Path $Tailscale)) {
-              throw "Tailscale installation failed."
-          }
-
-          "TAILSCALE_EXE=$Tailscale" >> $env:GITHUB_ENV
-
-      - name: Connect Tailscale
-        shell: pwsh
-        env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      - name: Keep Alive
+        shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-
-          if (!$env:TS_AUTHKEY) {
-              throw "TAILSCALE_AUTHKEY secret is required."
-          }
-
-          & $env:TAILSCALE_EXE up `
-            --authkey=$env:TS_AUTHKEY `
-            --hostname="windows-2022-$env:GITHUB_RUN_ID" `
-            --accept-dns=false
-
-          if ($LASTEXITCODE -ne 0) {
-              throw "Tailscale connection failed."
-          }
-
-          Start-Sleep -Seconds 10
-
-          $IP = & $env:TAILSCALE_EXE ip -4 | Select-Object -First 1
-
-          if (!$IP) {
-              throw "Tailscale IP not found."
-          }
-
-          "TAILSCALE_IP=$IP" >> $env:GITHUB_ENV
-
-      - name: Show RDP Information
-        shell: pwsh
-        run: |
-          Write-Host "=================================="
-          Write-Host "WINDOWS SERVER 2022"
-          Write-Host "=================================="
-          Write-Host "Host: $env:TAILSCALE_IP"
-          Write-Host "Port: 3389"
-          Write-Host "User: $env:RDP_USER"
-          Write-Host "Password: $env:RDP_PASSWORD"
-          Write-Host "=================================="
-
-          while ($true) {
-              Write-Host "Windows Server Running..."
-              Start-Sleep -Seconds 300
-          }
+          Write-Host "Username: runneradmin"
+          Write-Host "Tailscale IP (see above step output)"
+          Start-Sleep -Seconds 21000
