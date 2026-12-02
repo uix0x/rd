@@ -1,4 +1,5 @@
-name: linux-tailscale-ssh
+
+name: windows-2022-rdp-tailscale
 
 on:
   workflow_dispatch:
@@ -7,84 +8,112 @@ permissions:
   contents: read
 
 jobs:
-  ssh-server:
-    runs-on: ubuntu-22.04
+  windows-server:
+    runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
-      - name: Install & configure OpenSSH Server
-        shell: bash
-        run: |
-          set -e
-          sudo apt-get update -y
-          sudo apt-get install -y openssh-server
-          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
-          sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-          sudo sed -i 's/^#\?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config
-          grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo 'PasswordAuthentication yes' | sudo tee -a /etc/ssh/sshd_config
-          sudo systemctl restart ssh
-
-      - name: Create SSH user
-        shell: bash
+      - name: Configure Remote Desktop
+        shell: pwsh
         env:
-          SSH_USER: ${{ vars.SSH_USER || 'sshuser' }}
-          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD || 'ChangeMe!2024' }}
+          RDP_USER: ${{ vars.RDP_USER || 'rdpuser' }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          set -e
-          if ! id "$SSH_USER" &>/dev/null; then
-            sudo useradd -m -s /bin/bash "$SSH_USER"
-          fi
-          echo "$SSH_USER:$SSH_PASSWORD" | sudo chpasswd
-          sudo usermod -aG sudo "$SSH_USER"
-          echo "$SSH_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/90-$SSH_USER
-          sudo chmod 0440 /etc/sudoers.d/90-$SSH_USER
-          echo "SSH_USER=$SSH_USER" >> "$GITHUB_ENV"
-          echo "SSH_PASSWORD=$SSH_PASSWORD" >> "$GITHUB_ENV"
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "RDP_PASSWORD secret is required."
+          }
+
+          $Password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name $env:RDP_USER -Password $Password -PasswordNeverExpires
+          } else {
+              Set-LocalUser -Name $env:RDP_USER -Password $Password
+          }
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          "RDP_USER=$env:RDP_USER" >> $env:GITHUB_ENV
 
       - name: Install Tailscale
-        shell: bash
+        shell: pwsh
         run: |
-          set -e
-          curl -fsSL https://tailscale.com/install.sh | sh
+          $ErrorActionPreference = "Stop"
+
+          $Installer = "$env:TEMP\tailscale-setup.exe"
+
+          Invoke-WebRequest `
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $Installer
+
+          Start-Process $Installer -ArgumentList "/quiet" -Wait
+
+          $Tailscale = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (!(Test-Path $Tailscale)) {
+              throw "Tailscale installation failed."
+          }
+
+          "TAILSCALE_EXE=$Tailscale" >> $env:GITHUB_ENV
 
       - name: Connect Tailscale
-        shell: bash
+        shell: pwsh
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          set -e
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="gh-linux-$GITHUB_RUN_ID" --accept-dns=false
-          IP=""
-          for i in $(seq 1 12); do
-            sleep 5
-            IP=$(tailscale ip -4 2>/dev/null || true)
-            [ -n "$IP" ] && break
-          done
-          if [ -z "$IP" ]; then
-            echo "Tailscale IP not assigned." >&2
-            exit 1
-          fi
-          echo "TAILSCALE_IP=$IP" >> "$GITHUB_ENV"
+          $ErrorActionPreference = "Stop"
 
-      - name: Verify SSH reachability
-        shell: bash
-        run: |
-          set -e
-          if ! timeout 5 bash -c "cat < /dev/null > /dev/tcp/$TAILSCALE_IP/22" 2>/dev/null; then
-            echo "SSH port 22 is not reachable on $TAILSCALE_IP" >&2
-            exit 1
-          fi
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+              throw "TAILSCALE_AUTHKEY secret is required."
+          }
 
-      - name: Keep alive + print access info
-        shell: bash
+          & $env:TAILSCALE_EXE up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname="gh-windows-$env:GITHUB_RUN_ID" `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
+
+          $IP = ""
+
+          for ($i = 0; $i -lt 12; $i++) {
+              Start-Sleep 5
+              $IP = (& $env:TAILSCALE_EXE ip -4 2>$null | Select-Object -First 1)
+              if ($IP) { break }
+          }
+
+          if (!$IP) {
+              throw "Tailscale IP not assigned."
+          }
+
+          "TAILSCALE_IP=$IP" >> $env:GITHUB_ENV
+
+      - name: RDP Access Information
+        shell: pwsh
         run: |
-          echo "=== SSH ACCESS ==="
-          echo "Host:     $TAILSCALE_IP"
-          echo "Port:     22"
-          echo "User:     $SSH_USER"
-          echo "Password: $SSH_PASSWORD"
-          echo "=================="
-          while true; do
-            echo "[$(date -u +%FT%TZ)] SSH alive on $TAILSCALE_IP:22"
-            sleep 300
-          done
+          Write-Host "================================"
+          Write-Host "WINDOWS SERVER 2022 RDP"
+          Write-Host "================================"
+          Write-Host "Host: $env:TAILSCALE_IP"
+          Write-Host "Port: 3389"
+          Write-Host "User: $env:RDP_USER"
+          Write-Host "Password: GitHub Secret RDP_PASSWORD"
+          Write-Host "================================"
+
+          while ($true) {
+              Write-Host "[$(Get-Date -Format o)] Server Running"
+              Start-Sleep -Seconds 300
+          }
