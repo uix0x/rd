@@ -1,133 +1,90 @@
-name: win10 + tailscale + Download.bat script 
+name: linux-tailscale-ssh
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  secure-rdp:
-    runs-on: windows-2022
-    timeout-minutes: 43200
+  ssh-server:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Install & configure OpenSSH Server
+        shell: bash
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y openssh-server
+          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config
+          grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo 'PasswordAuthentication yes' | sudo tee -a /etc/ssh/sshd_config
+          sudo systemctl restart ssh
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-         
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
-
-      - name: Create RDP User with Fixed Password
+      - name: Create SSH user
+        shell: bash
+        env:
+          SSH_USER: ${{ vars.SSH_USER || 'sshuser' }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD || 'ChangeMe!2024' }}
         run: |
-          $password = "Mr.Joex2020"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          }
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-         
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-         
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
+          set -e
+          if ! id "$SSH_USER" &>/dev/null; then
+            sudo useradd -m -s /bin/bash "$SSH_USER"
+          fi
+          echo "$SSH_USER:$SSH_PASSWORD" | sudo chpasswd
+          sudo usermod -aG sudo "$SSH_USER"
+          echo "$SSH_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/90-$SSH_USER
+          sudo chmod 0440 /etc/sudoers.d/90-$SSH_USER
+          echo "SSH_USER=$SSH_USER" >> "$GITHUB_ENV"
+          echo "SSH_PASSWORD=$SSH_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Install Tailscale
+        shell: bash
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-         
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          set -e
+          curl -fsSL https://tailscale.com/install.sh | sh
 
-      - name: Establish Tailscale Connection
+      - name: Connect Tailscale
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-         
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
-          }
-         
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-     
-      - name: Verify RDP Accessibility
+          set -e
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="gh-linux-$GITHUB_RUN_ID" --accept-dns=false
+          IP=""
+          for i in $(seq 1 12); do
+            sleep 5
+            IP=$(tailscale ip -4 2>/dev/null || true)
+            [ -n "$IP" ] && break
+          done
+          if [ -z "$IP" ]; then
+            echo "Tailscale IP not assigned." >&2
+            exit 1
+          fi
+          echo "TAILSCALE_IP=$IP" >> "$GITHUB_ENV"
+
+      - name: Verify SSH reachability
+        shell: bash
         run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-         
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
+          set -e
+          if ! timeout 5 bash -c "cat < /dev/null > /dev/tcp/$TAILSCALE_IP/22" 2>/dev/null; then
+            echo "SSH port 22 is not reachable on $TAILSCALE_IP" >&2
+            exit 1
+          fi
 
-      - name: Maintain Connection + Watch RDP User
+      - name: Keep alive + print access info
+        shell: bash
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-
-          $rdpProfile = "C:\Users\RDP"
-          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          $downloadUrl = "https://gitlab.com/sultan09gx/pcme_rdp/-/raw/main/Downloads.bat"
-          $downloadPath = "$startupPath\Downloads.bat"
-
-          while ($true) {
-              if (Test-Path $rdpProfile) {
-                  try {
-                      if (-not (Test-Path $startupPath)) {
-                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                      }
-
-                      Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                      Write-Host "? Downloads.bat copied to $downloadPath"
-
-                      # Run the batch file for the first time
-                      cmd /c $downloadPath
-                      Write-Host "? Downloads.bat executed successfully"
-                      break
-                  }
-                  catch {
-                      Write-Host "? Error copying or executing Downloads.bat: $($_.Exception.Message)"
-                      break
-                  }
-              }
-              else {
-                  Write-Host "[$(Get-Date)] Waiting for RDP profile to be created..."
-                  Start-Sleep -Seconds 30
-              }
-          }
-
-          # Keep runner alive
-          while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
-          }
+          echo "=== SSH ACCESS ==="
+          echo "Host:     $TAILSCALE_IP"
+          echo "Port:     22"
+          echo "User:     $SSH_USER"
+          echo "Password: $SSH_PASSWORD"
+          echo "=================="
+          while true; do
+            echo "[$(date -u +%FT%TZ)] SSH alive on $TAILSCALE_IP:22"
+            sleep 300
+          done
